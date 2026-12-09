@@ -39,8 +39,20 @@ describe('start / sit rules (pure)', () => {
   });
   it('never starts a bench player who is out, on bye or on IR, and never uses one bench player twice', async () => {
     const r = await lineup(page, [P('a', 'RB', 'RB', 8, { p: { out: 2 } }), P('b', 'WR', 'W/R/T', 8, { p: { out: 2 } }),
-      P('x', 'RB', 'BN', 14), P('y', 'RB', 'BN', 9, { p: { out: 1 } }), P('z', 'RB', 'IR', 18)]);
+      P('x', 'RB', 'BN', 14), P('y', 'RB', 'BN', 9, { p: { out: 1 } }), P('z', 'RB', 'IR', 18, { p: { out: 2, injTag: 'O' } })]);
     assert.deepEqual(r.fixes.map(f => f[2]), ['x', null]);
+  });
+  it('fills a hole by moving the flex starter over and starting a bench player at flex', async () => {
+    const r = await page.evaluate(([pl]) => { const f = window.__FF_TEST__.api.computeLineup(pl, 6).fixes[0]; return [f.slot, f.sit.id, f.start.id, f.via && f.via.slot, f.via && f.via.start.id]; },
+      [[P('wr', 'WR', 'WR', 17, { p: { bye: 6 } }), P('wr2', 'WR', 'WR', 9), P('chase', 'WR', 'W/R/T', 15), P('rb', 'RB', 'BN', 18), P('te', 'TE', 'BN', 4)]]);
+    assert.deepEqual(r, ['WR', 'wr', 'chase', 'W/R/T', 'rb']);
+  });
+  it('brings back a player on IR whom Yahoo no longer lists out, but not one still out', async () => {
+    const run = pl => page.evaluate(([x]) => window.__FF_TEST__.api.computeLineup(x, 6).fixes.map(f => [f.slot, f.start && f.start.id, !!f.fromIR]), [pl]);
+    const te = P('te', 'TE', 'TE', 8, { p: { bye: 6 } }), bench = P('rb', 'RB', 'BN', 6);
+    assert.deepEqual(await run([te, bench, P('bowers', 'TE', 'IR', 9, { p: { injTag: 'Q' } })]), [['TE', 'bowers', true]]);
+    assert.deepEqual(await run([te, bench, P('bowers', 'TE', 'IR', 9, { p: { injTag: 'O', out: 1 } })]), [['TE', null, false]]);
+    assert.deepEqual(await run([te, P('te2', 'TE', 'BN', 3), P('bowers', 'TE', 'IR', 9, { p: { injTag: 'Q' } })]), [['TE', 'te2', false]], 'a healthy bench player comes first');
   });
   it('kickers and defenses go by this week\'s projection, not their record', async () => {
     const boswell = await lineup(page, [P('k', 'K', 'K', 7.5, { p: { proj: 8.8 } }), P('k2', 'K', 'BN', 11.7, { good: 3, p: { proj: 7.5 } })]);
@@ -889,5 +901,25 @@ describe('team page speed', () => {
     assert.equal((stats.methods || []).filter(m => m === 'GET /f1/LEAGUE/' + TEAM_ID).length, 1, 'only the page load itself, no second request for it');
     assert.doesNotMatch(await page.locator('.ff-lineup').innerText(), /loading\.\.\./);
     await context.close();
+  });
+});
+
+describe('filling a hole from IR on the board', () => {
+  it('tells you to bring back a player on IR whom Yahoo lists questionable, and names who would make room', async () => {
+    const allen = players.find(p => p.id === '3'), brooks = players.find(p => p.id === '10');
+    const saved = { bye: allen.bye, inj: brooks.inj, bbye: brooks.bye };
+    const probe = await openBoard(browser, { url: teamUrl() });
+    await probe.page.waitForSelector('.ff-verdict', { timeout: 30000 });
+    const week = +(await probe.page.locator('.ff-bar').innerText()).match(/week (\d+)/)[1];
+    await probe.context.close();
+    Object.assign(allen, { bye: week }); Object.assign(brooks, { inj: 'Q', bye: week + 2 });
+    try {
+      const { page, context } = await openBoard(browser, { url: teamUrl() });
+      await page.waitForFunction(() => /Bring Jonathon Brooks/.test((document.querySelector('.ff-board') || {}).innerText || ''), null, { timeout: 30000 });
+      const text = await page.locator('.ff-board').innerText();
+      assert.match(text, /Bring Jonathon Brooks \(RB\) back from IR and start him at RB \(Yahoo: Q\)\. It needs a roster spot: your weakest bench player is /);
+      assert.match(text, /on IR · Yahoo: Q|on your IR now/);
+      await context.close();
+    } finally { Object.assign(allen, { bye: saved.bye }); Object.assign(brooks, { inj: saved.inj, bye: saved.bbye }); }
   });
 });

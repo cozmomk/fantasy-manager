@@ -629,21 +629,30 @@
   const computeLineup = (players, week, slots) => {
     const starters = players.filter(p => !/^(BN|IR)$/.test(p.slot));
     const bench = players.filter(p => p.slot === 'BN');
-    const used = new Set(), fixes = [], swaps = [];
+    const used = new Set(), moved = new Set(), fixes = [], swaps = [];
+    const sv = p => (isNaN(startValue(p)) ? -1 : startValue(p));
     const best = (list, slot) => list.filter(b => !used.has(b.id) && !b.locked && !yahooSits(b) && canPlay(b, week) && slotFits(b, slot))
-      .sort((a, b) => ((a.injTag === 'Q' ? 1 : 0) - (b.injTag === 'Q' ? 1 : 0)) || ((isNaN(startValue(b)) ? -1 : startValue(b)) - (isNaN(startValue(a)) ? -1 : startValue(a))))[0];   // healthy first, then best scorer (K/DEF: best projection)
+      .sort((a, b) => ((a.injTag === 'Q' ? 1 : 0) - (b.injTag === 'Q' ? 1 : 0)) || (sv(b) - sv(a)))[0];   // healthy first, then best scorer (K/DEF: best projection)
+    // fill a hole: a bench player; else a flex starter moves into it and a bench player takes the flex;
+    // else a player on IR whom Yahoo no longer lists out (bringing him back costs a roster spot)
+    const fill = slot => {
+      const sub = best(bench, slot);
+      if (sub) { used.add(sub.id); return { start: sub }; }
+      for (const F of starters.filter(F => FLEX[F.slot] && !moved.has(F.id) && !F.locked && canPlay(F, week) && slotFits(F, slot)).sort((a, b) => sv(a) - sv(b))) {
+        const b2 = best(bench, F.slot);
+        if (b2) { used.add(b2.id); moved.add(F.id); return { start: F, via: { slot: F.slot, start: b2 } }; }
+      }
+      const ir = players.filter(p => p.slot === 'IR' && !used.has(p.id) && !p.locked && p.out === 0 && !OUT_TAGS.has(p.injTag) && p.injTag !== 'D' &&
+        p.bye !== week && !yahooSits(p) && slotFits(p, slot)).sort((a, b) => sv(b) - sv(a))[0];
+      if (ir) { used.add(ir.id); return { start: ir, fromIR: true }; }
+      return { start: null };
+    };
     for (const s of starters) {                       // 1. starters who cannot play this week
       if (canPlay(s, week) || s.locked) continue;   // a locked starter cannot be moved; the lineup table labels him
-      const sub = best(bench, s.slot);
-      if (sub) used.add(sub.id);
-      fixes.push({ slot: s.slot, sit: s, start: sub || null, why: s.injTag === 'Q' && gameWord(s.note, s.name, clockNow()) === 'inactive' ? 'inactive (Yahoo note, ' + s.note.date + ')' : AVAIL_TEXT[availability(s, week)] });
+      fixes.push({ slot: s.slot, sit: s, ...fill(s.slot), why: s.injTag === 'Q' && gameWord(s.note, s.name, clockNow()) === 'inactive' ? 'inactive (Yahoo note, ' + s.note.date + ')' : AVAIL_TEXT[availability(s, week)] });
     }
-    for (const pos of emptySlots(players, slots)) {
-      const sub = best(bench, pos);
-      if (sub) used.add(sub.id);
-      fixes.push({ slot: pos, sit: null, start: sub || null, why: 'empty' });
-    }
-    const healthy = starters.filter(s => canPlay(s, week)), cands = [];
+    for (const pos of emptySlots(players, slots)) fixes.push({ slot: pos, sit: null, ...fill(pos), why: 'empty' });
+    const healthy = starters.filter(s => canPlay(s, week) && !moved.has(s.id)), cands = [];
     for (const b of bench) {                           // 2. clear upgrades among healthy starters
       if (used.has(b.id) || b.locked || yahooSits(b) || !canPlay(b, week)) continue;
       for (const s of healthy) if (!s.locked && slotFits(b, s.slot) && betterToStart(b, s)) cands.push({ b, s, gain: byProjection(b, s) ? b.proj - s.proj : startScore(b) - startScore(s) });
@@ -672,7 +681,7 @@
   };
   const gamePlan = (players, week, L, now) => {
     const slotOf = new Map(players.map(p => [p.id, p.slot]));
-    L.fixes.forEach(f => { if (f.start) { slotOf.set(f.start.id, f.slot); if (f.sit) slotOf.set(f.sit.id, 'BN'); } });
+    L.fixes.forEach(f => { if (f.start) { slotOf.set(f.start.id, f.slot); if (f.sit) slotOf.set(f.sit.id, 'BN'); if (f.via) slotOf.set(f.via.start.id, f.via.slot); } });
     L.swaps.forEach(w => { slotOf.set(w.start.id, w.slot); slotOf.set(w.sit.id, 'BN'); });
     const starting = p => !/^(BN|IR)$/.test(slotOf.get(p.id));
     const planned = p => !p.locked && !!p.kick;
@@ -749,7 +758,7 @@
           startPct: h.includes('% Start') ? pct(cx[h.indexOf('% Start')]).v : NaN,
           game: (/\b(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) \d{1,2}:\d\d [ap]m (?:vs|@) [A-Za-z]+/.exec(tp) || [])[0] || '',
           gameLine: txt(r.querySelector('.ysf-player-detail')),   // the game under his name: scheduled, live, final or a bye
-          injTag: ([...r.querySelectorAll('span')].map(txt).find(s => INJ_TAG.test(s))) || '',
+          injTag: ([...r.querySelectorAll('span')].filter(s => !r.cells[0].contains(s)).map(txt).find(s => INJ_TAG.test(s))) || '',   // the slot cell says "IR" too
         });
       });
     });
@@ -1955,6 +1964,9 @@
     });
     b.appendChild(sec);
   };
+  const fixText = (f, nm) => (f.via ? 'Move ' + nm(f.start) + ' from ' + f.via.slot + ' to ' + f.slot + ' and start ' + nm(f.via.start) + ' at ' + f.via.slot + '.'
+    : f.fromIR ? 'Bring ' + nm(f.start) + ' back from IR and start him at ' + f.slot + ' (Yahoo: ' + (f.start.injTag || 'no injury tag') + ').'
+      : 'Start ' + nm(f.start) + ' at ' + f.slot + '.');
   // the Lineup verdict: also saved per league, so your other league's tray can show it
   const lineupVerdict = (R, week, now) => {
     const L = computeLineup(R.players, week, SLOTS), G = gamePlan(R.players, week, L, now);
@@ -1962,7 +1974,7 @@
     const guarded = criticalIssue();
     let kind, headline, sub;
     if (guarded) { kind = 'no'; headline = 'NO RECOMMENDATION: the data is not trustworthy'; sub = guarded.msg; }
-    else if (L.fixes.length) { kind = 'no'; headline = 'FIX YOUR LINEUP: ' + L.fixes.map(f => f.sit ? f.sit.name + ' ' + f.why : 'your ' + f.slot + ' slot is empty').join('; '); sub = L.fixes.map(f => f.start ? 'Start ' + nm(f.start) + ' at ' + f.slot + '.' : 'Nobody on your bench can fill ' + f.slot + (f.sit ? '.' : ': add one from the wire.')).join(' '); }
+    else if (L.fixes.length) { kind = 'no'; headline = 'FIX YOUR LINEUP: ' + L.fixes.map(f => f.sit ? f.sit.name + ' ' + f.why : 'your ' + f.slot + ' slot is empty').join('; '); sub = L.fixes.map(f => f.start ? fixText(f, nm) :'Nobody on your bench can fill ' + f.slot + (f.sit ? '.' : ': add one from the wire.')).join(' '); }
     else if (L.swaps.length) { kind = 'yes'; headline = 'START ' + L.swaps.map(w => w.start.name).join(', ') + ' (week ' + week + ')'; sub = L.swaps.map(w => w.start.name + ' over ' + w.sit.name + ' at ' + w.slot).join('; ') + '.'; }
     else if (G.tips.length) { kind = 'yes'; headline = 'Your week ' + week + ' lineup is right · ' + G.tips.length + ' optional reorder' + (G.tips.length > 1 ? 's' : ''); sub = 'Nobody in your lineup is out or on bye, and no bench player is clearly better than a starter.'; }
     else { kind = 'yes'; headline = 'Your week ' + week + ' lineup looks right'; sub = 'Nobody in your lineup is out or on bye, and no bench player is clearly better than a starter.'; }
@@ -1997,8 +2009,10 @@
     if (!guarded && (L.fixes.length || L.swaps.length)) {
       const g = ffGroup('Do now', 'now');
       g.appendChild(el('div', 'ff-hint', 'Recommended moves: make these in Yahoo.'));
-      L.fixes.concat(L.swaps).forEach(x => {
-        [x.start, x.sit].forEach(p => p && named.add(p.id));
+      L.fixes.concat(L.swaps).forEach(x0 => {
+        // a flex move: the table compares the bench player who joins the lineup with the one who leaves it
+        const x = x0.via ? { ...x0, start: x0.via.start } : x0;
+        [x0.start, x.start, x.sit].forEach(p => p && named.add(p.id));
         const t = el('table', 'ff-cmp'), h = el('tr');
         [x.why ? 'MUST FIX: ' + x.slot : 'SWAP: ' + x.slot, x.start ? 'START: ' + nm(x.start) : 'No bench player can play ' + x.slot, x.sit ? 'SIT: ' + nm(x.sit) : 'EMPTY SLOT'].forEach(c => h.appendChild(el('th', null, c)));
         t.appendChild(h);
@@ -2012,8 +2026,12 @@
         }
         if (!x.why && x.start && x.sit && usageDecided(x.start, x.sit))   // the swap is there because of his work, not his points: say so
           row('Usage', 'more work lately (' + f1(x.start.m.oppAvg) + ' vs ' + f1(x.sit.m.oppAvg) + ' carries + targets per game)', 'counts in the score');
-        row('Status', x.start ? healthText(x.start) + (x.start.bye === week ? '; on bye' : '') : '-', x.sit ? (x.why ? x.why : healthText(x.sit)) : 'empty: scores zero until filled');
+        row('Status', x.start ? healthText(x.start) + (x.start.bye === week ? '; on bye' : '') + (x.fromIR ? '; on your IR now' : '') : '-', x.sit ? (x.why ? x.why : healthText(x.sit)) : 'empty: scores zero until filled');
         g.appendChild(t);
+        if (x0.via || x0.fromIR) {
+          const room = R.benchFree > 0 ? 'You have an open bench spot for him.' : (d => 'It needs a roster spot: ' + (d ? 'your weakest bench player is ' + d.name + '.' : 'drop a bench player.'))(suggestReplace(R));
+          g.appendChild(el('div', 'ff-hint', fixText(x0, nm) + (x0.fromIR ? ' ' + room : '')));
+        }
         if (!x.start) g.appendChild(findFor(x.sit ? x.sit.pos : x.slot, 'Find a free-agent ' + (x.sit ? x.sit.pos : x.slot)));
       });
       b.appendChild(g);
@@ -2129,7 +2147,7 @@
       if (to) who.appendChild(el('span', 'ff-tag', '→ ' + (to === 'BN' ? 'bench' : to)));                    // the move the advice above makes
       if (named.has(p.id) && p.kick && !p.locked) who.appendChild(el('span', 'ff-pill nx', kickText(p.kick.key)));   // narrow widths: the time the advice depends on
       who.appendChild(el('div', 'gm xr', p.bye === week ? 'Bye' : (p.game || p.gameLine || '')));   // the game sits under the name at M and L
-      const status = (p.locked ? lockText(p) : a === 'ok' ? 'Healthy' : (a === 'q' ? 'Questionable' : AVAIL_TEXT[a])) + (irNotYet(p, R) ? ' · Doubtful: not IR-eligible yet' : '');
+      const status = (p.locked ? lockText(p) : a === 'ok' ? 'Healthy' : (a === 'q' ? 'Questionable' : AVAIL_TEXT[a] + (a === 'ir' && p.injTag && !OUT_TAGS.has(p.injTag) ? ' · Yahoo: ' + p.injTag : ''))) + (irNotYet(p, R) ? ' · Doubtful: not IR-eligible yet' : '');
       tr.append(el('td', 'lab', p.slot), who, el('td', (below ? 'l' : 'e') + ' xc', isNaN(p.proj) ? '-' : f1(p.proj)), el('td', 'e', short(p)), el('td', 'e xxc', isNaN(p.startPct) ? '-' : p.startPct + '%'),
         el('td', p.locked || a === 'ok' || a === 'q' ? 'e' : 'l', status));
       tbl.appendChild(tr);
@@ -2767,7 +2785,7 @@
   const adviceKey = w => 'advice:' + leagueId + ':' + w;
   let adviceMemo = null;
   const logAdvice = async (L, week) => {
-    const moves = L.fixes.filter(f => f.start).map(f => ({ start: f.start, sit: f.sit || { id: '', name: 'an empty slot' }, slot: f.slot })).concat(L.swaps.map(w => ({ start: w.start, sit: w.sit, slot: w.slot })));
+    const moves = L.fixes.filter(f => f.start).map(f => ({ start: f.via ? f.via.start : f.start, sit: f.sit || { id: '', name: 'an empty slot' }, slot: f.slot })).concat(L.swaps.map(w => ({ start: w.start, sit: w.sit, slot: w.slot })));
     if (!moves.length) return;
     if (!adviceMemo || adviceMemo.week !== week) adviceMemo = { week, d: kvGet(adviceKey(week)).then(v => v || {}) };
     const d = await adviceMemo.d;
